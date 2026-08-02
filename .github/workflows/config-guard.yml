@@ -100,7 +100,29 @@ jobs:
               '.github/workflows/coderabbit-trigger.yml',
               '.github/workflows/copilot-review.yml',
               '.github/workflows/config-guard.yml',
+              // Closes the drafts:false + auto_incremental_review:false gap:
+              // triggers CodeRabbit's one review pass on ready_for_review.
+              '.github/workflows/coderabbit-ready-trigger.yml',
+              // This repo's Claude Code project settings - defines hooks that
+              // run automatically (SessionStart, PreCompact). An unlabelled
+              // PR could otherwise add or repoint a hook command silently.
+              // Path is repo-specific: this repo keeps it at .claude/, not
+              // root (contrast claude-config, which uses root settings.json).
+              '.claude/settings.json',
             ]);
+
+            // Capture the head SHA before paginating listFiles, and again
+            // after. listFiles and pulls.get are separate live requests -
+            // a replacement push landing between them can keep the SAME
+            // changed_files count while swapping in a different file set,
+            // which the count-only check below cannot detect. If the head
+            // moved during inspection, the file list may not describe the
+            // revision being judged, so fail closed rather than trust it.
+            // Flagged by CodeRabbit on this PR.
+            const { data: prBefore } = await github.rest.pulls.get({
+              owner, repo, pull_number: prNumber,
+            });
+            const headBefore = prBefore.head.sha;
 
             // Page through every changed file. `filename` is the current path;
             // `previous_filename` is set on renames - a rename OUT of a
@@ -111,10 +133,29 @@ jobs:
               { owner, repo, pull_number: prNumber, per_page: 100 }
             );
 
+            // Re-fetch live rather than trust the event payload's snapshot:
+            // a push landing between the webhook firing and this step
+            // executing would make the payload stale, and comparing a live
+            // file list against a stale expected count is exactly the kind
+            // of check-time/use-time mismatch this guard cannot afford.
+            // Flagged by CodeRabbit on claude-config#158.
+            const { data: prAfter } = await github.rest.pulls.get({
+              owner, repo, pull_number: prNumber,
+            });
+
+            if (prAfter.head.sha !== headBefore) {
+              core.setFailed(
+                `PR head moved during inspection (${headBefore} -> ${prAfter.head.sha}). ` +
+                'The guard cannot prove the file list describes the revision being judged. ' +
+                'Re-run this check.'
+              );
+              return;
+            }
+
             // listFiles caps at 3000 files. A truncated list cannot prove the
             // protected paths are untouched, so fail closed rather than pass
             // on incomplete evidence.
-            const expected = context.payload.pull_request.changed_files;
+            const expected = prAfter.changed_files;
             if (typeof expected === 'number' && files.length < expected) {
               core.setFailed(
                 `File list truncated: received ${files.length} of ${expected} changed files. ` +

@@ -39,8 +39,15 @@ on:
     # re-verified, which the current-head check below requires to be
     # meaningful.
     types: [opened, synchronize, reopened, ready_for_review]
-  # Manual re-runs (e.g. after fixing the org's Copilot settings or the slug).
-  workflow_dispatch:
+  # NO workflow_dispatch. It was tried as a manual recovery path (e.g. after
+  # fixing the org's Copilot settings or the slug) but a dispatched run has
+  # no pull_request payload, so the script below could only detect that and
+  # exit successfully without requesting or verifying anything - a
+  # false green on the exact thing this workflow exists to prevent.
+  # Flagged by CodeRabbit on claude-config#158. Recovery path instead: use
+  # GitHub's native "Re-run failed jobs" on the failed PR-triggered run, or
+  # push an empty commit to re-trigger `synchronize`. Both re-run against a
+  # real PR, so the request+verify logic actually executes.
 
 concurrency:
   group: request-copilot-${{ github.event.pull_request.number }}
@@ -59,14 +66,11 @@ jobs:
     # dependabot[bot] excluded: dependabot-triggered runs get a read-only
     # GITHUB_TOKEN regardless of requested permissions, so requestReviewers
     # can only 403; dependabot PRs are covered by CodeRabbit auto-review
-    # instead (see .coderabbit.yaml). workflow_dispatch carries no
-    # pull_request payload, so it takes the first branch here and the script
-    # below exits cleanly instead.
+    # instead (see .coderabbit.yaml).
     if: >-
-      github.event_name == 'workflow_dispatch' ||
-      (github.event.pull_request.draft == false &&
+      github.event.pull_request.draft == false &&
       github.event.pull_request.head.repo.full_name == github.repository &&
-      github.actor != 'dependabot[bot]')
+      github.actor != 'dependabot[bot]'
 
     steps:
       - name: Request Copilot and verify it is attached
@@ -82,11 +86,6 @@ jobs:
           TARGET_ALIASES: copilot-pull-request-reviewer[bot],copilot-pull-request-reviewer,copilot
         with:
           script: |
-            if (!context.payload.pull_request) {
-              core.notice('workflow_dispatch without PR context - use the Actions UI on a PR branch or re-run a failed PR run');
-              return;
-            }
-
             const { owner, repo } = context.repo;
             const prNumber = context.payload.pull_request.number;
 
@@ -157,7 +156,18 @@ jobs:
               );
             }
 
-            const state = await reviewerIsAttached();
+            // One immediate read is unreliable: listRequestedReviewers is
+            // eventually consistent, and Copilot removes itself from the
+            // requested list WHILE it reviews (the review of this head only
+            // appears once it finishes). Poll before declaring failure, or
+            // this job generates exactly the false reds it exists to kill.
+            const sleep = (ms) => new Promise(r => setTimeout(r, ms));
+            let state = await reviewerIsAttached();
+            for (let attempt = 1; attempt <= 5 && !state.attached; attempt++) {
+              core.info(`Reviewer not visible yet - retry ${attempt}/5 in 10s.`);
+              await sleep(10000);
+              state = await reviewerIsAttached();
+            }
 
             if (state.attached) {
               if (requestError) {
